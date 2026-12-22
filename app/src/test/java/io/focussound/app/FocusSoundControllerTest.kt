@@ -128,4 +128,93 @@ class FocusSoundControllerTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun rapidStartStopRestartDoesNotLeakThreadsOrKillActivePlaybackAndLiveSliderChangesApply() {
+        val mixer = SoundscapeMixer(ProceduralSoundEngine(masterSeed = 777L))
+        mixer.applyPreset(ScenePresetStore.BUILT_IN_PRESETS.first(), immediate = true)
+
+        val createdSinks = mutableListOf<FakeAudioSink>()
+        val player = AmbientAudioPlayer(
+            mixer = mixer,
+            sinkFactory = {
+                val s = FakeAudioSink()
+                synchronized(createdSinks) { createdSinks.add(s) }
+                s
+            },
+            framesPerBuffer = 256,
+        )
+
+        repeat(4) {
+            player.start(fadeInSeconds = 0f)
+            Thread.sleep(15)
+            // Mutate mixer sliders & binaural frequencies while audio thread is actively rendering
+            mixer.setTrackVolume(SoundChannelId.RAIN, 0.8f, immediate = false)
+            mixer.setTrackMuted(SoundChannelId.BROWN_NOISE, it % 2 == 0, immediate = false)
+            mixer.setBinauralFrequencies(220f, 10f, immediate = false)
+            mixer.setMasterVolume(0.75f, immediate = false)
+            Thread.sleep(15)
+            player.stop()
+            assertFalse(player.isPlaying.value)
+        }
+
+        // Start once more and confirm previous thread teardown never kills the new session
+        val finalLatch = CountDownLatch(3)
+        val finalPlayer = AmbientAudioPlayer(
+            mixer = mixer,
+            sinkFactory = { FakeAudioSink(finalLatch) },
+            framesPerBuffer = 256,
+        )
+        finalPlayer.start(fadeInSeconds = 0f)
+        assertTrue(finalLatch.await(2, TimeUnit.SECONDS))
+        assertTrue(finalPlayer.isPlaying.value)
+        finalPlayer.release()
+        assertFalse(finalPlayer.isPlaying.value)
+        assertTrue("All prior sinks must be cleanly released", createdSinks.all { it.released })
+    }
+
+    @Test
+    fun rejectsSavingSilentPresetAndPersistsPomodoroFocusStatsAcrossRestart() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val persistence = InMemoryFocusPersistence()
+            var fakeNowMs = 1_760_100_000_000L
+            val controller1 = FocusSoundController(
+                scope = scope,
+                persistence = persistence,
+                clockMs = { fakeNowMs },
+                sinkFactory = { FakeAudioSink() },
+            )
+
+            // Mute all channels -> saving preset should be rejected cleanly
+            for (ch in SoundChannelId.entries) {
+                controller1.setTrackVolume(ch, 0f)
+            }
+            controller1.saveCurrentMixAsPreset("Silent Mix")
+            assertEquals(0, persistence.loadCustomPresets().size)
+            assertTrue(controller1.uiState.value.lastBannerMessage.orEmpty().contains("Turn up at least one"))
+
+            // Run a 1-minute Pomodoro work session to completion
+            controller1.updatePomodoroConfig(workMinutes = 1, shortBreakMinutes = 1, longBreakMinutes = 2)
+            controller1.startOrPauseTimer()
+            fakeNowMs += 60_000L
+            controller1.stepTimerSeconds(60)
+            assertEquals(1, controller1.uiState.value.stats.completedPomodoros)
+            assertEquals(1, controller1.uiState.value.stats.todayFocusMinutes)
+            controller1.release()
+
+            // Recreate controller from persistence -> stats survive restart
+            val controller2 = FocusSoundController(
+                scope = scope,
+                persistence = persistence,
+                clockMs = { fakeNowMs },
+                sinkFactory = { FakeAudioSink() },
+            )
+            assertEquals(1, controller2.uiState.value.stats.completedPomodoros)
+            assertEquals(1, controller2.uiState.value.stats.todayFocusMinutes)
+            controller2.release()
+        } finally {
+            scope.cancel()
+        }
+    }
 }

@@ -346,6 +346,9 @@ internal class SimpleJsonParser(private val input: String) {
                         'r' -> sb.append('\r')
                         't' -> sb.append('\t')
                         'u' -> {
+                            if (pos + 4 > input.length) {
+                                throw IllegalArgumentException("Truncated unicode escape at position $pos")
+                            }
                             val hex = input.substring(pos, pos + 4)
                             sb.append(hex.toInt(16).toChar())
                             pos += 4

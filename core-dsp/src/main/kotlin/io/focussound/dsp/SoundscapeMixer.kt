@@ -191,6 +191,12 @@ class SoundscapeMixer(
         }
     }
 
+    fun setBinauralFrequencies(carrierHz: Float, beatHz: Float, immediate: Boolean = false) {
+        synchronized(lock) {
+            engine.setBinauralFrequencies(carrierHz = carrierHz, beatHz = beatHz, immediate = immediate)
+        }
+    }
+
     fun applyPreset(preset: SoundscapePreset, immediate: Boolean = false) {
         synchronized(lock) {
             for (ch in channels) {

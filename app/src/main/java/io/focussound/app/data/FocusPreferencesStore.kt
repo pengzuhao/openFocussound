@@ -2,6 +2,7 @@ package io.focussound.app.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 import io.focussound.dsp.FocusSessionRecord
 import io.focussound.dsp.ScenePresetStore
 import io.focussound.dsp.SoundscapePreset
@@ -38,7 +39,7 @@ class SharedPrefsFocusPersistence(context: Context) : FocusPersistence {
     }
 
     override fun saveCustomPresets(presets: List<SoundscapePreset>) {
-        prefs.edit().putString(KEY_CUSTOM_PRESETS, ScenePresetStore.serializePresets(presets)).apply()
+        prefs.edit { putString(KEY_CUSTOM_PRESETS, ScenePresetStore.serializePresets(presets)) }
     }
 
     override fun loadSessionHistory(): List<FocusSessionRecord> {
@@ -47,7 +48,7 @@ class SharedPrefsFocusPersistence(context: Context) : FocusPersistence {
     }
 
     override fun saveSessionHistory(sessions: List<FocusSessionRecord>) {
-        prefs.edit().putString(KEY_SESSION_HISTORY, ScenePresetStore.serializeSessions(sessions)).apply()
+        prefs.edit { putString(KEY_SESSION_HISTORY, ScenePresetStore.serializeSessions(sessions)) }
     }
 
     companion object {

@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Abstraction over real-time PCM-16 stereo audio output so [AmbientAudioPlayer] can run
@@ -27,7 +29,7 @@ interface PcmAudioSink {
  * Production Android [AudioTrack] streaming sink (44.1 kHz, Stereo, 16-bit PCM).
  */
 class AndroidAudioTrackSink : PcmAudioSink {
-    private var track: AudioTrack? = null
+    private val trackRef = AtomicReference<AudioTrack?>(null)
 
     override fun open(sampleRate: Int, bufferSizeBytes: Int) {
         stopAndRelease()
@@ -48,26 +50,30 @@ class AndroidAudioTrackSink : PcmAudioSink {
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
             .build()
 
-        track = AudioTrack.Builder()
+        val created = AudioTrack.Builder()
             .setAudioAttributes(attributes)
             .setAudioFormat(audioFormat)
             .setBufferSizeInBytes(minBuf * 2)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
+        trackRef.set(created)
     }
 
     override fun play() {
-        track?.play()
+        trackRef.get()?.play()
     }
 
     override fun write(pcm: ShortArray, offsetInShorts: Int, sizeInShorts: Int): Int {
-        val t = track ?: return -1
-        return t.write(pcm, offsetInShorts, sizeInShorts, AudioTrack.WRITE_BLOCKING)
+        val t = trackRef.get() ?: return -1
+        return try {
+            t.write(pcm, offsetInShorts, sizeInShorts, AudioTrack.WRITE_BLOCKING)
+        } catch (_: IllegalStateException) {
+            -1
+        }
     }
 
     override fun stopAndRelease() {
-        val t = track ?: return
-        track = null
+        val t = trackRef.getAndSet(null) ?: return
         try {
             if (t.playState == AudioTrack.PLAYSTATE_PLAYING) {
                 t.pause()
@@ -77,7 +83,7 @@ class AndroidAudioTrackSink : PcmAudioSink {
         } catch (_: IllegalStateException) {
             // Track already stopped
         } finally {
-            t.release()
+            runCatching { t.release() }
         }
     }
 }
@@ -92,6 +98,7 @@ class AmbientAudioPlayer(
     private val framesPerBuffer: Int = 1024,
 ) {
     private val running = AtomicBoolean(false)
+    private val generation = AtomicLong(0L)
     private val lock = Any()
     private var audioThread: Thread? = null
     private var activeSink: PcmAudioSink? = null
@@ -105,6 +112,7 @@ class AmbientAudioPlayer(
     fun start(fadeInSeconds: Float = 0.6f) {
         synchronized(lock) {
             if (running.get()) return
+            val sessionToken = generation.incrementAndGet()
             running.set(true)
             _isPlaying.value = true
 
@@ -124,11 +132,15 @@ class AmbientAudioPlayer(
                 try {
                     runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
                     sink.open(sampleRate, bufferBytes)
+                    if (!running.get() || generation.get() != sessionToken) {
+                        return@Thread
+                    }
                     sink.play()
                     val pcmBuffer = ShortArray(framesPerBuffer * 2)
 
-                    while (running.get()) {
+                    while (running.get() && generation.get() == sessionToken) {
                         mixer.renderPcm16Interleaved(framesPerBuffer, pcmBuffer)
+                        if (!running.get() || generation.get() != sessionToken) break
                         _peakLevel.value = mixer.lastPeakLevel
                         val written = sink.write(pcmBuffer, 0, pcmBuffer.size)
                         if (written < 0) {
@@ -137,11 +149,17 @@ class AmbientAudioPlayer(
                     }
                 } finally {
                     sink.stopAndRelease()
-                    running.set(false)
-                    _isPlaying.value = false
-                    _peakLevel.value = 0f
+                    synchronized(lock) {
+                        if (generation.get() == sessionToken) {
+                            running.set(false)
+                            if (activeSink === sink) activeSink = null
+                            if (audioThread === Thread.currentThread()) audioThread = null
+                            _isPlaying.value = false
+                            _peakLevel.value = 0f
+                        }
+                    }
                 }
-            }, "FocusSound-AudioThread")
+            }, "FocusSound-AudioThread-$sessionToken")
             thread.isDaemon = true
             audioThread = thread
             thread.start()
@@ -150,25 +168,34 @@ class AmbientAudioPlayer(
 
     fun stop() {
         val threadToJoin: Thread?
+        val sinkToStop: PcmAudioSink?
         synchronized(lock) {
-            if (!running.getAndSet(false)) {
-                _isPlaying.value = false
-                _peakLevel.value = 0f
-                return
-            }
+            generation.incrementAndGet()
+            val wasRunning = running.getAndSet(false)
             threadToJoin = audioThread
             audioThread = null
-        }
-        try {
-            threadToJoin?.join(1_500L)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
-        synchronized(lock) {
-            activeSink?.stopAndRelease()
+            sinkToStop = activeSink
             activeSink = null
             _isPlaying.value = false
             _peakLevel.value = 0f
+            if (!wasRunning && threadToJoin == null && sinkToStop == null) {
+                return
+            }
+        }
+        // Wake thread if sleeping/blocked, join cleanly, and guarantee idempotent sink release
+        threadToJoin?.interrupt()
+        try {
+            threadToJoin?.join(250L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        sinkToStop?.stopAndRelease()
+        if (threadToJoin != null && threadToJoin.isAlive) {
+            try {
+                threadToJoin.join(1_000L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
     }
 
