@@ -1,0 +1,24 @@
+# Gradle & build outputs
+.gradle/
+.kotlin/
+build/
+**/build/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Local machine configuration
+local.properties
+
+# IDE & OS files
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Signing & secrets
+*.jks
+*.keystore
+keystore.properties

@@ -1,0 +1,361 @@
+package io.focussound.app
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import io.focussound.app.audio.AmbientAudioPlayer
+import io.focussound.app.audio.PcmAudioSink
+import io.focussound.app.data.FocusPersistence
+import io.focussound.app.data.InMemoryFocusPersistence
+import io.focussound.app.data.SharedPrefsFocusPersistence
+import io.focussound.dsp.BinauralProfile
+import io.focussound.dsp.FocusSessionRecord
+import io.focussound.dsp.FocusStats
+import io.focussound.dsp.FocusTimerEngine
+import io.focussound.dsp.PomodoroConfig
+import io.focussound.dsp.ProceduralSoundEngine
+import io.focussound.dsp.ScenePresetStore
+import io.focussound.dsp.SleepTimerConfig
+import io.focussound.dsp.SoundChannelId
+import io.focussound.dsp.SoundscapeMixer
+import io.focussound.dsp.SoundscapePreset
+import io.focussound.dsp.TimerEvent
+import io.focussound.dsp.TimerPhase
+import io.focussound.dsp.TimerState
+import io.focussound.dsp.TimerStatus
+import io.focussound.dsp.TrackMixState
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+data class FocusUiState(
+    val timerState: TimerState = TimerState(),
+    val pomodoroConfig: PomodoroConfig = PomodoroConfig(),
+    val sleepConfig: SleepTimerConfig = SleepTimerConfig(),
+    val isAudioPlaying: Boolean = false,
+    val peakLevel: Float = 0f,
+    val masterVolume: Float = 0.85f,
+    val tracks: List<TrackMixState> = emptyList(),
+    val binauralCarrierHz: Float = BinauralProfile.FOCUS_40HZ.carrierHz,
+    val binauralBeatHz: Float = BinauralProfile.FOCUS_40HZ.beatHz,
+    val presets: List<SoundscapePreset> = ScenePresetStore.BUILT_IN_PRESETS,
+    val activePresetId: String? = ScenePresetStore.BUILT_IN_PRESETS.first().id,
+    val stats: FocusStats = FocusStats(0, 0, 0, 0, emptyList()),
+    val recentSessions: List<FocusSessionRecord> = emptyList(),
+    val lastBannerMessage: String? = null,
+)
+
+/**
+ * Pure Kotlin controller coordinating DSP synthesis, mixing, AudioTrack playback,
+ * Pomodoro/Sleep timer state machine, and preset/history persistence.
+ */
+class FocusSoundController(
+    private val scope: CoroutineScope,
+    private val persistence: FocusPersistence = InMemoryFocusPersistence(),
+    private val tickerDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    sinkFactory: (() -> PcmAudioSink)? = null,
+) {
+    val soundEngine = ProceduralSoundEngine()
+    val mixer = SoundscapeMixer(soundEngine)
+    val presetStore = ScenePresetStore(persistence.loadCustomPresets())
+    val timerEngine = FocusTimerEngine(
+        initialConfig = PomodoroConfig(),
+        initialHistory = persistence.loadSessionHistory(),
+    )
+    val audioPlayer = if (sinkFactory != null) {
+        AmbientAudioPlayer(mixer = mixer, sinkFactory = sinkFactory)
+    } else {
+        AmbientAudioPlayer(mixer = mixer)
+    }
+
+    private var sleepConfig = SleepTimerConfig(durationMinutes = 30, fadeOutSeconds = 120)
+    private var masterVolume = 0.85f
+    private var activePresetId: String? = ScenePresetStore.BUILT_IN_PRESETS.first().id
+    private var tickerJob: Job? = null
+
+    private val _uiState = MutableStateFlow(FocusUiState())
+    val uiState: StateFlow<FocusUiState> = _uiState.asStateFlow()
+
+    init {
+        val initialPreset = presetStore.allPresets().first()
+        mixer.applyPreset(initialPreset, immediate = true)
+        timerEngine.setActivePresetName(initialPreset.name)
+        publishState()
+
+        scope.launch {
+            audioPlayer.isPlaying.collect { playing ->
+                _uiState.update { it.copy(isAudioPlaying = playing) }
+            }
+        }
+        scope.launch {
+            audioPlayer.peakLevel.collect { peak ->
+                _uiState.update { it.copy(peakLevel = peak) }
+            }
+        }
+    }
+
+    fun toggleAudioPlayback() {
+        if (audioPlayer.isPlaying.value) {
+            audioPlayer.stop()
+        } else {
+            if (mixer.activeChannelCount() == 0) {
+                selectPreset(presetStore.builtInPresets().first().id)
+            }
+            mixer.setSleepGainMultiplier(1.0f, immediate = true)
+            audioPlayer.start(fadeInSeconds = 0.5f)
+        }
+    }
+
+    fun startOrPauseTimer() {
+        when (timerEngine.state.status) {
+            TimerStatus.RUNNING -> {
+                timerEngine.pause()
+                stopTicker()
+            }
+            TimerStatus.PAUSED -> {
+                timerEngine.resume()
+                if (!audioPlayer.isPlaying.value) {
+                    audioPlayer.start(fadeInSeconds = 0.4f)
+                }
+                startTicker()
+            }
+            TimerStatus.STOPPED -> {
+                timerEngine.startOrResume(clockMs())
+                mixer.setSleepGainMultiplier(timerEngine.state.sleepFadeGain, immediate = true)
+                if (!audioPlayer.isPlaying.value) {
+                    audioPlayer.start(fadeInSeconds = 0.6f)
+                }
+                startTicker()
+            }
+        }
+        publishState()
+    }
+
+    fun skipTimerPhase() {
+        val events = timerEngine.skip(clockMs())
+        handleTimerEvents(events)
+        if (timerEngine.state.status != TimerStatus.RUNNING) {
+            stopTicker()
+        }
+        publishState()
+    }
+
+    fun resetTimer() {
+        timerEngine.reset()
+        stopTicker()
+        mixer.setSleepGainMultiplier(1.0f, immediate = false)
+        publishState()
+    }
+
+    fun updatePomodoroConfig(workMinutes: Int, shortBreakMinutes: Int, longBreakMinutes: Int, cycles: Int = 4) {
+        timerEngine.updateConfig(
+            PomodoroConfig(
+                workMinutes = workMinutes,
+                shortBreakMinutes = shortBreakMinutes,
+                longBreakMinutes = longBreakMinutes,
+                cyclesBeforeLongBreak = cycles,
+                autoStartBreaks = true,
+                autoStartWork = false,
+            )
+        )
+        publishState()
+    }
+
+    fun updateSleepConfig(durationMinutes: Int, fadeOutSeconds: Int) {
+        sleepConfig = SleepTimerConfig(durationMinutes = durationMinutes, fadeOutSeconds = fadeOutSeconds)
+        publishState()
+    }
+
+    fun startSleepTimer(applyOceanNightPreset: Boolean = false) {
+        if (applyOceanNightPreset) {
+            val oceanPreset = presetStore.findByName("Ocean Night")
+            if (oceanPreset != null) {
+                selectPreset(oceanPreset.id)
+            }
+        }
+        timerEngine.startSleep(sleepConfig, clockMs())
+        mixer.setSleepGainMultiplier(timerEngine.state.sleepFadeGain, immediate = true)
+        if (!audioPlayer.isPlaying.value) {
+            audioPlayer.start(fadeInSeconds = 1.0f)
+        }
+        startTicker()
+        publishState(banner = "Sleep fade-out armed (${sleepConfig.durationMinutes}m, fade ${sleepConfig.effectiveFadeOutSeconds}s)")
+    }
+
+    fun stopSleepTimer() {
+        timerEngine.reset()
+        stopTicker()
+        mixer.setSleepGainMultiplier(1.0f, immediate = false)
+        audioPlayer.stop()
+        publishState(banner = "Sleep timer stopped")
+    }
+
+    fun selectPreset(presetId: String) {
+        val preset = presetStore.findById(presetId) ?: return
+        activePresetId = preset.id
+        mixer.applyPreset(preset, immediate = false)
+        timerEngine.setActivePresetName(preset.name)
+        publishState(banner = "Loaded preset: ${preset.name}")
+    }
+
+    fun setTrackVolume(channelId: SoundChannelId, volume: Float) {
+        mixer.setTrackVolume(channelId, volume, immediate = false)
+        activePresetId = null
+        publishState()
+    }
+
+    fun toggleTrackMute(channelId: SoundChannelId) {
+        val current = mixer.snapshotTrackStates().firstOrNull { it.channelId == channelId } ?: return
+        mixer.setTrackMuted(channelId, !current.muted, immediate = false)
+        publishState()
+    }
+
+    fun setMasterVolume(volume: Float) {
+        masterVolume = volume.coerceIn(0f, 1f)
+        mixer.setMasterVolume(masterVolume, immediate = false)
+        publishState()
+    }
+
+    fun setBinauralProfile(profile: BinauralProfile) {
+        soundEngine.setBinauralFrequencies(profile.carrierHz, profile.beatHz, immediate = false)
+        if ((mixer.snapshotTrackStates().firstOrNull { it.channelId == SoundChannelId.BINAURAL_BEATS }?.volume ?: 0f) < 0.05f) {
+            mixer.setTrackVolume(SoundChannelId.BINAURAL_BEATS, 0.30f, immediate = false)
+        }
+        activePresetId = null
+        publishState()
+    }
+
+    fun setCustomBinaural(carrierHz: Float, beatHz: Float) {
+        soundEngine.setBinauralFrequencies(carrierHz, beatHz, immediate = false)
+        activePresetId = null
+        publishState()
+    }
+
+    fun saveCurrentMixAsPreset(name: String, description: String = "Custom soundscape") {
+        val volumes = mixer.snapshotTrackStates()
+            .filter { !it.muted && it.volume > 0.01f }
+            .associate { it.channelId to it.volume }
+        val saved = presetStore.saveCustomPreset(
+            name = name,
+            description = description,
+            trackVolumes = volumes,
+            binauralCarrierHz = soundEngine.binauralGenerator.carrierHz,
+            binauralBeatHz = soundEngine.binauralGenerator.beatHz,
+        )
+        persistence.saveCustomPresets(presetStore.customPresets())
+        activePresetId = saved.id
+        timerEngine.setActivePresetName(saved.name)
+        publishState(banner = "Saved preset: ${saved.name}")
+    }
+
+    fun deleteCustomPreset(presetId: String) {
+        if (presetStore.deleteCustomPreset(presetId)) {
+            persistence.saveCustomPresets(presetStore.customPresets())
+            if (activePresetId == presetId) activePresetId = null
+            publishState(banner = "Deleted custom preset")
+        }
+    }
+
+    fun clearBanner() {
+        _uiState.update { it.copy(lastBannerMessage = null) }
+    }
+
+    /** Exposed for deterministic JVM unit tests. */
+    fun stepTimerSeconds(seconds: Int) {
+        val events = timerEngine.tick(seconds, clockMs())
+        if (timerEngine.state.phase == TimerPhase.SLEEP) {
+            mixer.setSleepGainMultiplier(timerEngine.state.sleepFadeGain, immediate = false)
+        }
+        handleTimerEvents(events)
+        publishState()
+    }
+
+    private fun startTicker() {
+        stopTicker()
+        tickerJob = scope.launch(tickerDispatcher) {
+            while (isActive && timerEngine.state.status == TimerStatus.RUNNING) {
+                delay(1_000L)
+                stepTimerSeconds(1)
+            }
+        }
+    }
+
+    private fun stopTicker() {
+        tickerJob?.cancel()
+        tickerJob = null
+    }
+
+    private fun handleTimerEvents(events: List<TimerEvent>) {
+        var banner: String? = null
+        for (event in events) {
+            when (event) {
+                is TimerEvent.SessionRecorded -> {
+                    persistence.saveSessionHistory(timerEngine.sessionHistory())
+                }
+                is TimerEvent.PhaseCompleted -> {
+                    banner = "${event.completedPhase.label} complete → ${event.nextPhase.label}"
+                }
+                TimerEvent.SleepCompletedAutoStop -> {
+                    stopTicker()
+                    mixer.setSleepGainMultiplier(0f, immediate = true)
+                    audioPlayer.stop()
+                    banner = "Sleep fade-out finished — playback stopped"
+                }
+            }
+        }
+        if (banner != null) {
+            _uiState.update { it.copy(lastBannerMessage = banner) }
+        }
+    }
+
+    private fun publishState(banner: String? = null) {
+        val now = clockMs()
+        val history = timerEngine.sessionHistory().asReversed().take(20)
+        _uiState.update { prev ->
+            prev.copy(
+                timerState = timerEngine.state,
+                pomodoroConfig = timerEngine.config,
+                sleepConfig = sleepConfig,
+                isAudioPlaying = audioPlayer.isPlaying.value,
+                peakLevel = audioPlayer.peakLevel.value,
+                masterVolume = masterVolume,
+                tracks = mixer.snapshotTrackStates(),
+                binauralCarrierHz = soundEngine.binauralGenerator.carrierHz,
+                binauralBeatHz = soundEngine.binauralGenerator.beatHz,
+                presets = presetStore.allPresets(),
+                activePresetId = activePresetId,
+                stats = timerEngine.computeStats(now),
+                recentSessions = history,
+                lastBannerMessage = banner ?: prev.lastBannerMessage,
+            )
+        }
+    }
+
+    fun release() {
+        stopTicker()
+        audioPlayer.release()
+    }
+}
+
+class FocusSoundViewModel(application: Application) : AndroidViewModel(application) {
+    val controller = FocusSoundController(
+        scope = viewModelScope,
+        persistence = SharedPrefsFocusPersistence(application.applicationContext),
+    )
+
+    val uiState: StateFlow<FocusUiState> = controller.uiState
+
+    override fun onCleared() {
+        controller.release()
+        super.onCleared()
+    }
+}
