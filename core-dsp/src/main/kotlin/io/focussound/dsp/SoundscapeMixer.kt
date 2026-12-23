@@ -135,6 +135,10 @@ class SoundscapeMixer(
     private var externalSleepGain: Float = 1.0f
     private var smoothedSleepGain: Float = 1.0f
 
+    @Volatile
+    private var externalDuckingGain: Float = 1.0f
+    private var smoothedDuckingGain: Float = 1.0f
+
     val fadeEnvelope = FadeEnvelope(sampleRate = sampleRate, initialGain = 1.0f)
 
     // ~15ms parameter smoothing eliminates audible zipper artifacts while dragging sliders
@@ -190,6 +194,18 @@ class SoundscapeMixer(
             }
         }
     }
+
+    fun setDuckingGainMultiplier(gain: Float, immediate: Boolean = false) {
+        synchronized(lock) {
+            val clamped = gain.coerceIn(0f, 1f)
+            externalDuckingGain = clamped
+            if (immediate) {
+                smoothedDuckingGain = clamped
+            }
+        }
+    }
+
+    fun duckingGainMultiplier(): Float = externalDuckingGain
 
     fun setBinauralFrequencies(carrierHz: Float, beatHz: Float, immediate: Boolean = false) {
         synchronized(lock) {
@@ -314,13 +330,16 @@ class SoundscapeMixer(
         var peak = 0f
         var master = smoothedMasterVolume
         var sleepG = smoothedSleepGain
+        var duckG = smoothedDuckingGain
         val targetMaster = targetMasterVolume
         val targetSleep = externalSleepGain
+        val targetDuck = externalDuckingGain
 
         for (i in 0 until frameCount) {
             master += smoothingAlpha * (targetMaster - master)
             sleepG += smoothingAlpha * (targetSleep - sleepG)
-            val totalGain = master * sleepG * fadeEnvelope.nextGain()
+            duckG += smoothingAlpha * (targetDuck - duckG)
+            val totalGain = master * sleepG * duckG * fadeEnvelope.nextGain()
 
             val limitedL = softLimit(outLeft[i] * totalGain, limiterDrive)
             val limitedR = softLimit(outRight[i] * totalGain, limiterDrive)
@@ -335,6 +354,7 @@ class SoundscapeMixer(
 
         smoothedMasterVolume = master
         smoothedSleepGain = sleepG
+        smoothedDuckingGain = duckG
         lastPeakLevel = peak
     }
 

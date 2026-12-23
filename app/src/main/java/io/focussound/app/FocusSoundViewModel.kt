@@ -2,12 +2,10 @@ package io.focussound.app
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
 import io.focussound.app.audio.AmbientAudioPlayer
 import io.focussound.app.audio.PcmAudioSink
 import io.focussound.app.data.FocusPersistence
 import io.focussound.app.data.InMemoryFocusPersistence
-import io.focussound.app.data.SharedPrefsFocusPersistence
 import io.focussound.dsp.BinauralProfile
 import io.focussound.dsp.FocusSessionRecord
 import io.focussound.dsp.FocusStats
@@ -54,6 +52,19 @@ data class FocusUiState(
 )
 
 /**
+ * Bridge decoupling [FocusSoundController] from Android foreground service orchestration so
+ * JVM unit tests can run deterministically without Android framework services while production
+ * routes playback, AudioFocus, MediaSession, and WakeLock through `AmbientPlaybackService`.
+ */
+interface PlaybackServiceBridge {
+    fun onStartAudioRequested(fadeInSeconds: Float)
+    fun onPauseOrStopAudioRequested(timerStillRunning: Boolean)
+    fun onForegroundSyncRequested()
+    fun onStopAllRequested()
+    fun onSleepCompleted()
+}
+
+/**
  * Pure Kotlin controller coordinating DSP synthesis, mixing, AudioTrack playback,
  * Pomodoro/Sleep timer state machine, and preset/history persistence.
  */
@@ -63,6 +74,7 @@ class FocusSoundController(
     private val tickerDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     sinkFactory: (() -> PcmAudioSink)? = null,
+    playbackBridge: PlaybackServiceBridge? = null,
 ) {
     val soundEngine = ProceduralSoundEngine()
     val mixer = SoundscapeMixer(soundEngine)
@@ -75,6 +87,24 @@ class FocusSoundController(
         AmbientAudioPlayer(mixer = mixer, sinkFactory = sinkFactory)
     } else {
         AmbientAudioPlayer(mixer = mixer)
+    }
+
+    private val bridge: PlaybackServiceBridge = playbackBridge ?: object : PlaybackServiceBridge {
+        override fun onStartAudioRequested(fadeInSeconds: Float) {
+            startAudioNow(fadeInSeconds)
+        }
+
+        override fun onPauseOrStopAudioRequested(timerStillRunning: Boolean) {
+            pauseAudioOnly()
+        }
+
+        override fun onForegroundSyncRequested() = Unit
+
+        override fun onStopAllRequested() {
+            audioPlayer.stop()
+        }
+
+        override fun onSleepCompleted() = Unit
     }
 
     private val stateLock = Any()
@@ -106,13 +136,105 @@ class FocusSoundController(
 
     fun toggleAudioPlayback() {
         if (audioPlayer.isPlaying.value) {
-            audioPlayer.stop()
+            val timerRunning = synchronized(stateLock) { timerEngine.state.status == TimerStatus.RUNNING }
+            bridge.onPauseOrStopAudioRequested(timerStillRunning = timerRunning)
         } else {
-            if (mixer.activeChannelCount() == 0) {
-                selectPreset(presetStore.builtInPresets().first().id)
+            ensureActiveChannel()
+            val inRunningSleep = synchronized(stateLock) {
+                timerEngine.state.phase == TimerPhase.SLEEP && timerEngine.state.status == TimerStatus.RUNNING
             }
+            if (!inRunningSleep) {
+                mixer.setSleepGainMultiplier(1.0f, immediate = true)
+            }
+            bridge.onStartAudioRequested(0.5f)
+        }
+    }
+
+    /**
+     * Direct AudioTrack start invoked by [AmbientPlaybackService] after AudioFocus is granted
+     * (or directly by the default JVM test bridge).
+     */
+    fun startAudioNow(fadeInSeconds: Float = 0.5f) {
+        ensureActiveChannel()
+        val inRunningSleep = synchronized(stateLock) {
+            timerEngine.state.phase == TimerPhase.SLEEP && timerEngine.state.status == TimerStatus.RUNNING
+        }
+        if (!inRunningSleep) {
             mixer.setSleepGainMultiplier(1.0f, immediate = true)
-            audioPlayer.start(fadeInSeconds = 0.5f)
+        }
+        audioPlayer.start(fadeInSeconds = fadeInSeconds)
+        publishState()
+    }
+
+    /**
+     * Pauses only AudioTrack playback (used for transient AudioFocus loss, noisy output, or
+     * audio-off while a silent Pomodoro timer continues running).
+     */
+    fun pauseAudioOnly() {
+        audioPlayer.stop()
+        publishState()
+    }
+
+    /**
+     * Pauses both AudioTrack playback and any running Pomodoro/Sleep timer (used by notification
+     * Pause, MediaSession onPause, and QS Tile toggle while timer is active).
+     */
+    fun pausePlaybackAndTimer() {
+        val pausedTimer = synchronized(stateLock) {
+            if (timerEngine.state.status == TimerStatus.RUNNING) {
+                timerEngine.pause()
+                true
+            } else {
+                false
+            }
+        }
+        if (pausedTimer) {
+            stopTicker()
+        }
+        audioPlayer.stop()
+        publishState()
+    }
+
+    /**
+     * Resumes paused timer (if any) and starts AudioTrack playback (used by notification Resume
+     * and MediaSession onPlay after AudioFocus is granted).
+     */
+    fun resumePlaybackAndTimer(fadeInSeconds: Float = 0.4f) {
+        val shouldStartTicker = synchronized(stateLock) {
+            if (timerEngine.state.status == TimerStatus.PAUSED) {
+                timerEngine.resume()
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldStartTicker) {
+            startTicker()
+        }
+        startAudioNow(fadeInSeconds = fadeInSeconds)
+    }
+
+    /**
+     * Stops audio playback, resets any running/paused timer, and restores gain multipliers.
+     */
+    fun stopPlaybackAndTimer() {
+        synchronized(stateLock) {
+            timerEngine.reset()
+        }
+        stopTicker()
+        mixer.setSleepGainMultiplier(1.0f, immediate = false)
+        mixer.setDuckingGainMultiplier(1.0f, immediate = false)
+        audioPlayer.stop()
+        publishState()
+    }
+
+    fun setDuckingGain(gain: Float) {
+        mixer.setDuckingGainMultiplier(gain, immediate = false)
+    }
+
+    private fun ensureActiveChannel() {
+        if (mixer.activeChannelCount() == 0) {
+            selectPreset(presetStore.builtInPresets().first().id)
         }
     }
 
@@ -148,14 +270,14 @@ class FocusSoundController(
             }
         }
         if (shouldStopTicker) stopTicker()
-        if (shouldStartAudio) {
-            if (mixer.activeChannelCount() == 0) {
-                selectPreset(presetStore.builtInPresets().first().id)
-            }
-            audioPlayer.start(fadeInSeconds = fadeInSec)
-        }
         if (shouldStartTicker) startTicker()
         publishState()
+        if (shouldStartAudio) {
+            ensureActiveChannel()
+            bridge.onStartAudioRequested(fadeInSec)
+        } else if (shouldStartTicker) {
+            bridge.onForegroundSyncRequested()
+        }
     }
 
     fun skipTimerPhase() {
@@ -217,11 +339,13 @@ class FocusSoundController(
             msg to timerEngine.state.sleepFadeGain
         }
         mixer.setSleepGainMultiplier(fadeGain, immediate = true)
-        if (!audioPlayer.isPlaying.value) {
-            audioPlayer.start(fadeInSeconds = 1.0f)
-        }
         startTicker()
         publishState(banner = bannerText)
+        if (!audioPlayer.isPlaying.value) {
+            bridge.onStartAudioRequested(1.0f)
+        } else {
+            bridge.onForegroundSyncRequested()
+        }
     }
 
     fun stopSleepTimer() {
@@ -230,8 +354,9 @@ class FocusSoundController(
         }
         stopTicker()
         mixer.setSleepGainMultiplier(1.0f, immediate = false)
-        audioPlayer.stop()
+        mixer.setDuckingGainMultiplier(1.0f, immediate = false)
         publishState(banner = "Sleep timer stopped")
+        bridge.onStopAllRequested()
     }
 
     fun selectPreset(presetId: String) {
@@ -375,6 +500,7 @@ class FocusSoundController(
             stopTicker()
             mixer.setSleepGainMultiplier(0f, immediate = true)
             audioPlayer.stop()
+            bridge.onSleepCompleted()
         }
         if (banner != null) {
             _uiState.update { it.copy(lastBannerMessage = banner) }
@@ -414,15 +540,7 @@ class FocusSoundController(
 }
 
 class FocusSoundViewModel(application: Application) : AndroidViewModel(application) {
-    val controller = FocusSoundController(
-        scope = viewModelScope,
-        persistence = SharedPrefsFocusPersistence(application.applicationContext),
-    )
+    val controller: FocusSoundController = FocusSoundRuntime.get(application).controller
 
     val uiState: StateFlow<FocusUiState> = controller.uiState
-
-    override fun onCleared() {
-        controller.release()
-        super.onCleared()
-    }
 }
