@@ -190,6 +190,9 @@ class BrownNoiseGenerator(
     private val sampleRate: Int = DEFAULT_SAMPLE_RATE,
     private val gain: Float = 0.65f,
 ) : SoundGenerator {
+    init {
+        require(sampleRate in MIN_SAMPLE_RATE..MAX_SAMPLE_RATE) { "Invalid sampleRate: $sampleRate" }
+    }
     override val channelId: SoundChannelId = SoundChannelId.BROWN_NOISE
 
     private class BrownChannel(seed: Long, sampleRate: Int) {
@@ -244,6 +247,9 @@ class RainGenerator(
     seed: Long = 0x4444_0004L,
     private val sampleRate: Int = DEFAULT_SAMPLE_RATE,
 ) : SoundGenerator {
+    init {
+        require(sampleRate in MIN_SAMPLE_RATE..MAX_SAMPLE_RATE) { "Invalid sampleRate: $sampleRate" }
+    }
     override val channelId: SoundChannelId = SoundChannelId.RAIN
 
     private class DropletVoice {
@@ -363,6 +369,9 @@ class OceanWavesGenerator(
     seed: Long = 0x5555_0005L,
     private val sampleRate: Int = DEFAULT_SAMPLE_RATE,
 ) : SoundGenerator {
+    init {
+        require(sampleRate in MIN_SAMPLE_RATE..MAX_SAMPLE_RATE) { "Invalid sampleRate: $sampleRate" }
+    }
     override val channelId: SoundChannelId = SoundChannelId.OCEAN_WAVES
 
     private val surfPink = PinkNoiseGenerator(seed xor 0x1A2B_3C4DL, gain = 0.12f)
@@ -393,30 +402,39 @@ class OceanWavesGenerator(
         surfPink.render(pinkL, pinkR, frameCount)
         deepBrown.render(brownL, brownR, frameCount)
 
+        // Slow LFOs (~0.11 Hz and ~0.043 Hz) change imperceptibly over 32 samples (~0.7ms);
+        // updating trigonometric/exp coefficients at control rate eliminates ~97% of per-sample transcendentals.
+        var shapedL = 0.5f
+        var shapedR = 0.5f
+        var alphaL = 0.1f
+        var alphaR = 0.1f
+        val controlStride = 32
+
         for (i in 0 until frameCount) {
-            val tideMod = 0.75 + 0.25 * sin(secondaryLfoPhase)
+            if ((i and (controlStride - 1)) == 0) {
+                val tideMod = 0.75 + 0.25 * sin(secondaryLfoPhase)
 
-            // Asymmetric wave swell envelope in [0.15, 1.0]
-            val swellL = (0.5 + 0.5 * sin(primaryLfoPhase))
-            val shapedL = (0.18 + 0.82 * swellL * swellL) * tideMod
+                val swellL = 0.5 + 0.5 * sin(primaryLfoPhase)
+                val shapedLD = (0.18 + 0.82 * swellL * swellL) * tideMod
+                val swellR = 0.5 + 0.5 * sin(primaryLfoPhase - stereoLagRad)
+                val shapedRD = (0.18 + 0.82 * swellR * swellR) * tideMod
 
-            val swellR = (0.5 + 0.5 * sin(primaryLfoPhase - stereoLagRad))
-            val shapedR = (0.18 + 0.82 * swellR * swellR) * tideMod
+                val cutoffL = 220.0 + 1980.0 * shapedLD
+                val cutoffR = 220.0 + 1980.0 * shapedRD
+                alphaL = (1.0 - exp(-TWO_PI * cutoffL / sampleRate)).toFloat()
+                alphaR = (1.0 - exp(-TWO_PI * cutoffR / sampleRate)).toFloat()
+                shapedL = shapedLD.toFloat()
+                shapedR = shapedRD.toFloat()
+            }
 
-            // Dynamic one-pole LPF cutoff opens from 220 Hz (receding) to 2200 Hz (crest foam)
-            val cutoffL = 220.0 + 1980.0 * shapedL
-            val cutoffR = 220.0 + 1980.0 * shapedR
-            val alphaL = (1.0 - exp(-TWO_PI * cutoffL / sampleRate)).toFloat()
-            val alphaR = (1.0 - exp(-TWO_PI * cutoffR / sampleRate)).toFloat()
-
-            val surfInL = pinkL[i] * shapedL.toFloat()
-            val surfInR = pinkR[i] * shapedR.toFloat()
+            val surfInL = pinkL[i] * shapedL
+            val surfInR = pinkR[i] * shapedR
 
             lpStateL += alphaL * (surfInL - lpStateL)
             lpStateR += alphaR * (surfInR - lpStateR)
 
-            left[i] = lpStateL * 0.9f + brownL[i] * (0.25f + 0.35f * shapedL.toFloat())
-            right[i] = lpStateR * 0.9f + brownR[i] * (0.25f + 0.35f * shapedR.toFloat())
+            left[i] = lpStateL * 0.9f + brownL[i] * (0.25f + 0.35f * shapedL)
+            right[i] = lpStateR * 0.9f + brownR[i] * (0.25f + 0.35f * shapedR)
 
             primaryLfoPhase += primaryLfoInc
             if (primaryLfoPhase >= TWO_PI) primaryLfoPhase -= TWO_PI
@@ -443,6 +461,9 @@ class CampfireGenerator(
     seed: Long = 0x6666_0006L,
     private val sampleRate: Int = DEFAULT_SAMPLE_RATE,
 ) : SoundGenerator {
+    init {
+        require(sampleRate in MIN_SAMPLE_RATE..MAX_SAMPLE_RATE) { "Invalid sampleRate: $sampleRate" }
+    }
     override val channelId: SoundChannelId = SoundChannelId.CAMPFIRE
 
     private class CrackleVoice {
@@ -563,15 +584,20 @@ class BinauralBeatsGenerator(
     private val sampleRate: Int = DEFAULT_SAMPLE_RATE,
     initialCarrierHz: Float = BinauralProfile.FOCUS_40HZ.carrierHz,
     initialBeatHz: Float = BinauralProfile.FOCUS_40HZ.beatHz,
-    private val amplitude: Float = 0.32f,
+    amplitude: Float = 0.32f,
 ) : SoundGenerator {
+    init {
+        require(sampleRate in MIN_SAMPLE_RATE..MAX_SAMPLE_RATE) { "Invalid sampleRate: $sampleRate" }
+    }
     override val channelId: SoundChannelId = SoundChannelId.BINAURAL_BEATS
 
-    @Volatile
-    private var targetCarrierHz: Float = initialCarrierHz.coerceIn(60f, 800f)
+    private val safeAmplitude: Float = sanitizeFinite(amplitude, 0.32f).coerceIn(0f, 1f)
 
     @Volatile
-    private var targetBeatHz: Float = initialBeatHz.coerceIn(0.5f, 60f)
+    private var targetCarrierHz: Float = sanitizeFinite(initialCarrierHz, BinauralProfile.FOCUS_40HZ.carrierHz).coerceIn(60f, 800f)
+
+    @Volatile
+    private var targetBeatHz: Float = sanitizeFinite(initialBeatHz, BinauralProfile.FOCUS_40HZ.beatHz).coerceIn(0.5f, 60f)
 
     private var currentCarrierHz: Double = targetCarrierHz.toDouble()
     private var currentBeatHz: Double = targetBeatHz.toDouble()
@@ -588,8 +614,8 @@ class BinauralBeatsGenerator(
         get() = targetBeatHz
 
     fun setFrequencies(carrierHz: Float, beatHz: Float, immediate: Boolean = false) {
-        val clampedCarrier = carrierHz.coerceIn(60f, 800f)
-        val clampedBeat = beatHz.coerceIn(0.5f, 60f)
+        val clampedCarrier = sanitizeFinite(carrierHz, targetCarrierHz).coerceIn(60f, 800f)
+        val clampedBeat = sanitizeFinite(beatHz, targetBeatHz).coerceIn(0.5f, 60f)
         targetCarrierHz = clampedCarrier
         targetBeatHz = clampedBeat
         if (immediate) {
@@ -607,14 +633,14 @@ class BinauralBeatsGenerator(
             currentCarrierHz += slewAlpha * (tCarrier - currentCarrierHz)
             currentBeatHz += slewAlpha * (tBeat - currentBeatHz)
 
-            left[i] = (sin(phaseLeft) * amplitude).toFloat()
-            right[i] = (sin(phaseRight) * amplitude).toFloat()
+            left[i] = (sin(phaseLeft) * safeAmplitude).toFloat()
+            right[i] = (sin(phaseRight) * safeAmplitude).toFloat()
 
             phaseLeft += currentCarrierHz * invSampleRate
-            if (phaseLeft >= TWO_PI) phaseLeft -= TWO_PI
+            while (phaseLeft >= TWO_PI) phaseLeft -= TWO_PI
 
             phaseRight += (currentCarrierHz + currentBeatHz) * invSampleRate
-            if (phaseRight >= TWO_PI) phaseRight -= TWO_PI
+            while (phaseRight >= TWO_PI) phaseRight -= TWO_PI
         }
     }
 
@@ -672,6 +698,11 @@ class ProceduralSoundEngine(
 }
 
 const val DEFAULT_SAMPLE_RATE = 44_100
+internal const val MIN_SAMPLE_RATE = 100
+internal const val MAX_SAMPLE_RATE = 384_000
 internal const val TWO_PI = 2.0 * PI
 internal const val TWO_PI_F = (2.0 * PI).toFloat()
 internal const val HALF_PI = PI * 0.5
+
+internal fun sanitizeFinite(value: Float, fallback: Float): Float =
+    if (value.isFinite()) value else fallback

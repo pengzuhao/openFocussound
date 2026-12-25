@@ -44,7 +44,7 @@ class ScenePresetStore(
         val trimmedName = name.trim().ifEmpty { "Custom Mix ${customPresets.size + 1}" }
         val presetId = id ?: "custom-${trimmedName.lowercase().replace(Regex("[^a-z0-9]+"), "-")}-${customPresets.size + 1}"
         val sanitizedVolumes = trackVolumes
-            .mapValues { (_, v) -> v.coerceIn(0f, 1f) }
+            .mapValues { (_, v) -> sanitizeFinite(v, 0f).coerceIn(0f, 1f) }
             .filterValues { it > 0.001f }
 
         val preset = SoundscapePreset(
@@ -53,8 +53,8 @@ class ScenePresetStore(
             description = description.trim().ifEmpty { "Custom procedural soundscape" },
             isBuiltIn = false,
             trackVolumes = sanitizedVolumes,
-            binauralCarrierHz = binauralCarrierHz.coerceIn(60f, 800f),
-            binauralBeatHz = binauralBeatHz.coerceIn(0.5f, 60f),
+            binauralCarrierHz = sanitizeFinite(binauralCarrierHz, 200f).coerceIn(60f, 800f),
+            binauralBeatHz = sanitizeFinite(binauralBeatHz, 40f).coerceIn(0.5f, 60f),
         )
 
         val existingIdx = customPresets.indexOfFirst { it.id == presetId }
@@ -141,13 +141,13 @@ class ScenePresetStore(
                 sb.append("\"name\":").append(quote(preset.name)).append(',')
                 sb.append("\"description\":").append(quote(preset.description)).append(',')
                 sb.append("\"isBuiltIn\":").append(preset.isBuiltIn).append(',')
-                sb.append("\"binauralCarrierHz\":").append(preset.binauralCarrierHz).append(',')
-                sb.append("\"binauralBeatHz\":").append(preset.binauralBeatHz).append(',')
+                sb.append("\"binauralCarrierHz\":").append(sanitizeFinite(preset.binauralCarrierHz, 200f)).append(',')
+                sb.append("\"binauralBeatHz\":").append(sanitizeFinite(preset.binauralBeatHz, 40f)).append(',')
                 sb.append("\"trackVolumes\":{")
                 val entries = preset.trackVolumes.entries.toList()
                 entries.forEachIndexed { vIdx, (channel, vol) ->
                     if (vIdx > 0) sb.append(',')
-                    sb.append(quote(channel.name)).append(':').append(vol)
+                    sb.append(quote(channel.name)).append(':').append(sanitizeFinite(vol, 0f).coerceIn(0f, 1f))
                 }
                 sb.append("}}")
             }
@@ -262,6 +262,7 @@ class ScenePresetStore(
  */
 internal class SimpleJsonParser(private val input: String) {
     private var pos = 0
+    private var depth = 0
 
     fun parseValue(): Any? {
         skipWhitespace()
@@ -277,54 +278,64 @@ internal class SimpleJsonParser(private val input: String) {
     }
 
     private fun parseObject(): Map<String, Any?> {
-        expect('{')
-        val map = LinkedHashMap<String, Any?>()
-        skipWhitespace()
-        if (peek() == '}') {
-            pos++
-            return map
-        }
-        while (pos < input.length) {
+        if (++depth > MAX_DEPTH) throw IllegalArgumentException("JSON nesting exceeds max depth ($MAX_DEPTH)")
+        try {
+            expect('{')
+            val map = LinkedHashMap<String, Any?>()
             skipWhitespace()
-            val key = parseString()
-            skipWhitespace()
-            expect(':')
-            val value = parseValue()
-            map[key] = value
-            skipWhitespace()
-            when (peek()) {
-                ',' -> pos++
-                '}' -> {
-                    pos++
-                    return map
-                }
-                else -> throw IllegalArgumentException("Expected ',' or '}' at position $pos")
+            if (peek() == '}') {
+                pos++
+                return map
             }
+            while (pos < input.length) {
+                skipWhitespace()
+                val key = parseString()
+                skipWhitespace()
+                expect(':')
+                val value = parseValue()
+                map[key] = value
+                skipWhitespace()
+                when (peek()) {
+                    ',' -> pos++
+                    '}' -> {
+                        pos++
+                        return map
+                    }
+                    else -> throw IllegalArgumentException("Expected ',' or '}' at position $pos")
+                }
+            }
+            throw IllegalArgumentException("Unterminated JSON object")
+        } finally {
+            depth--
         }
-        throw IllegalArgumentException("Unterminated JSON object")
     }
 
     private fun parseArray(): List<Any?> {
-        expect('[')
-        val list = ArrayList<Any?>()
-        skipWhitespace()
-        if (peek() == ']') {
-            pos++
-            return list
-        }
-        while (pos < input.length) {
-            list.add(parseValue())
+        if (++depth > MAX_DEPTH) throw IllegalArgumentException("JSON nesting exceeds max depth ($MAX_DEPTH)")
+        try {
+            expect('[')
+            val list = ArrayList<Any?>()
             skipWhitespace()
-            when (peek()) {
-                ',' -> pos++
-                ']' -> {
-                    pos++
-                    return list
-                }
-                else -> throw IllegalArgumentException("Expected ',' or ']' at position $pos")
+            if (peek() == ']') {
+                pos++
+                return list
             }
+            while (pos < input.length) {
+                list.add(parseValue())
+                skipWhitespace()
+                when (peek()) {
+                    ',' -> pos++
+                    ']' -> {
+                        pos++
+                        return list
+                    }
+                    else -> throw IllegalArgumentException("Expected ',' or ']' at position $pos")
+                }
+            }
+            throw IllegalArgumentException("Unterminated JSON array")
+        } finally {
+            depth--
         }
-        throw IllegalArgumentException("Unterminated JSON array")
     }
 
     private fun parseString(): String {
@@ -399,11 +410,19 @@ internal class SimpleJsonParser(private val input: String) {
             while (pos < input.length && input[pos].isDigit()) pos++
         }
         val token = input.substring(start, pos)
-        return if (isFloat) {
-            token.toDouble()
-        } else {
-            token.toLong()
+        return try {
+            if (isFloat) {
+                token.toDouble()
+            } else {
+                token.toLong()
+            }
+        } catch (ex: NumberFormatException) {
+            throw IllegalArgumentException("Invalid JSON number '$token' at position $start", ex)
         }
+    }
+
+    companion object {
+        private const val MAX_DEPTH = 64
     }
 
     private fun skipWhitespace() {

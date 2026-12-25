@@ -217,4 +217,30 @@ class FocusSoundControllerTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun ambientAudioPlayerExitsCleanlyOnConsecutiveZeroWritesWithoutSpinning() {
+        val mixer = SoundscapeMixer(ProceduralSoundEngine(masterSeed = 909L))
+        mixer.applyPreset(ScenePresetStore.BUILT_IN_PRESETS.first(), immediate = true)
+        val zeroWrites = AtomicInteger(0)
+        val releasedLatch = CountDownLatch(1)
+        val stalledSink = object : PcmAudioSink {
+            override fun open(sampleRate: Int, bufferSizeBytes: Int) = Unit
+            override fun play() = Unit
+            override fun write(pcm: ShortArray, offsetInShorts: Int, sizeInShorts: Int): Int {
+                zeroWrites.incrementAndGet()
+                return 0 // simulate halted AudioTrack returning 0 bytes written
+            }
+            override fun stopAndRelease() {
+                releasedLatch.countDown()
+            }
+        }
+        val player = AmbientAudioPlayer(mixer = mixer, sinkFactory = { stalledSink }, framesPerBuffer = 256)
+        player.start(fadeInSeconds = 0f)
+        assertTrue("Expected stalled sink to trigger clean shutdown and release", releasedLatch.await(2, TimeUnit.SECONDS))
+        Thread.sleep(30)
+        assertFalse(player.isPlaying.value)
+        assertTrue("Expected bounded zero-write retries, got ${zeroWrites.get()}", zeroWrites.get() in 1..20)
+        player.release()
+    }
 }

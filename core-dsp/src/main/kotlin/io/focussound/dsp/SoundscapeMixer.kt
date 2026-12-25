@@ -16,7 +16,7 @@ data class TrackMixState(
     val muted: Boolean = false,
 ) {
     val effectiveVolume: Float
-        get() = if (muted) 0f else volume.coerceIn(0f, 1f)
+        get() = if (muted) 0f else sanitizeFinite(volume, 0f).coerceIn(0f, 1f)
 }
 
 /**
@@ -35,8 +35,12 @@ class FadeEnvelope(
     private val sampleRate: Int = DEFAULT_SAMPLE_RATE,
     initialGain: Float = 1f,
 ) {
+    init {
+        require(sampleRate in MIN_SAMPLE_RATE..MAX_SAMPLE_RATE) { "Invalid sampleRate: $sampleRate" }
+    }
+
     @Volatile
-    private var currentGain: Double = initialGain.coerceIn(0f, 1f).toDouble()
+    private var currentGain: Double = sanitizeFinite(initialGain, 1f).coerceIn(0f, 1f).toDouble()
     private var startGain: Double = currentGain
     private var targetGain: Double = currentGain
     private var totalSamples: Long = 0L
@@ -52,7 +56,7 @@ class FadeEnvelope(
 
     @Synchronized
     fun setImmediate(gain: Float) {
-        val clamped = gain.coerceIn(0f, 1f).toDouble()
+        val clamped = sanitizeFinite(gain, currentGain.toFloat()).coerceIn(0f, 1f).toDouble()
         currentGain = clamped
         startGain = clamped
         targetGain = clamped
@@ -67,14 +71,15 @@ class FadeEnvelope(
         durationSeconds: Float,
         curve: FadeCurve = FadeCurve.COSINE,
     ) {
-        val clampedTarget = target.coerceIn(0f, 1f).toDouble()
-        if (durationSeconds <= 0f) {
+        val clampedTarget = sanitizeFinite(target, targetGain.toFloat()).coerceIn(0f, 1f).toDouble()
+        if (!durationSeconds.isFinite() || durationSeconds <= 0f) {
             setImmediate(clampedTarget.toFloat())
             return
         }
         startGain = currentGain
         targetGain = clampedTarget
-        totalSamples = (durationSeconds.toDouble() * sampleRate).toLong().coerceAtLeast(1L)
+        val computedSamples = (durationSeconds.toDouble() * sampleRate).toLong()
+        totalSamples = computedSamples.coerceAtLeast(1L)
         elapsedSamples = 0L
         this.curve = curve
         active = true
@@ -93,6 +98,25 @@ class FadeEnvelope(
      */
     @Synchronized
     fun nextGain(): Float {
+        return advanceSampleLocked()
+    }
+
+    /**
+     * Fills [outGains] with [frameCount] sample-accurate gain multipliers under a single lock
+     * acquisition per buffer instead of acquiring a monitor lock on every audio sample.
+     */
+    @Synchronized
+    fun fillBlock(outGains: FloatArray, frameCount: Int) {
+        if (!active || totalSamples <= 0L) {
+            outGains.fill(currentGain.toFloat(), 0, frameCount)
+            return
+        }
+        for (i in 0 until frameCount) {
+            outGains[i] = advanceSampleLocked()
+        }
+    }
+
+    private fun advanceSampleLocked(): Float {
         if (!active || totalSamples <= 0L) {
             return currentGain.toFloat()
         }
@@ -149,12 +173,20 @@ class SoundscapeMixer(
     private var channelRightScratch = FloatArray(0)
     private var mixLeftScratch = FloatArray(0)
     private var mixRightScratch = FloatArray(0)
+    private var fadeGainScratch = FloatArray(0)
+
+    private val safeLimiterDrive: Float = sanitizeFinite(limiterDrive, 1.0f).coerceIn(0.1f, 10.0f)
+
+    init {
+        require(sampleRate in MIN_SAMPLE_RATE..MAX_SAMPLE_RATE) { "Invalid sampleRate: $sampleRate" }
+    }
 
     @Volatile
     var lastPeakLevel: Float = 0f
         private set
 
     fun setTrackVolume(channelId: SoundChannelId, volume: Float, immediate: Boolean = false) {
+        if (!volume.isFinite()) return
         synchronized(lock) {
             val idx = channelId.ordinal
             val clamped = volume.coerceIn(0f, 1f)
@@ -176,6 +208,7 @@ class SoundscapeMixer(
     }
 
     fun setMasterVolume(volume: Float, immediate: Boolean = false) {
+        if (!volume.isFinite()) return
         synchronized(lock) {
             val clamped = volume.coerceIn(0f, 1f)
             targetMasterVolume = clamped
@@ -186,6 +219,7 @@ class SoundscapeMixer(
     }
 
     fun setSleepGainMultiplier(gain: Float, immediate: Boolean = false) {
+        if (!gain.isFinite()) return
         synchronized(lock) {
             val clamped = gain.coerceIn(0f, 1f)
             externalSleepGain = clamped
@@ -196,6 +230,7 @@ class SoundscapeMixer(
     }
 
     fun setDuckingGainMultiplier(gain: Float, immediate: Boolean = false) {
+        if (!gain.isFinite()) return
         synchronized(lock) {
             val clamped = gain.coerceIn(0f, 1f)
             externalDuckingGain = clamped
@@ -216,7 +251,7 @@ class SoundscapeMixer(
     fun applyPreset(preset: SoundscapePreset, immediate: Boolean = false) {
         synchronized(lock) {
             for (ch in channels) {
-                val vol = (preset.trackVolumes[ch] ?: 0f).coerceIn(0f, 1f)
+                val vol = sanitizeFinite(preset.trackVolumes[ch] ?: 0f, 0f).coerceIn(0f, 1f)
                 val idx = ch.ordinal
                 targetVolumes[idx] = vol
                 mutedFlags[idx] = false
@@ -301,6 +336,7 @@ class SoundscapeMixer(
             channelRightScratch = FloatArray(frameCount)
             mixLeftScratch = FloatArray(frameCount)
             mixRightScratch = FloatArray(frameCount)
+            fadeGainScratch = FloatArray(frameCount)
         }
     }
 
@@ -327,6 +363,8 @@ class SoundscapeMixer(
             smoothedVolumes[idx] = g
         }
 
+        fadeEnvelope.fillBlock(fadeGainScratch, frameCount)
+
         var peak = 0f
         var master = smoothedMasterVolume
         var sleepG = smoothedSleepGain
@@ -339,10 +377,10 @@ class SoundscapeMixer(
             master += smoothingAlpha * (targetMaster - master)
             sleepG += smoothingAlpha * (targetSleep - sleepG)
             duckG += smoothingAlpha * (targetDuck - duckG)
-            val totalGain = master * sleepG * duckG * fadeEnvelope.nextGain()
+            val totalGain = master * sleepG * duckG * fadeGainScratch[i]
 
-            val limitedL = softLimit(outLeft[i] * totalGain, limiterDrive)
-            val limitedR = softLimit(outRight[i] * totalGain, limiterDrive)
+            val limitedL = softLimit(outLeft[i] * totalGain, safeLimiterDrive)
+            val limitedR = softLimit(outRight[i] * totalGain, safeLimiterDrive)
             outLeft[i] = limitedL
             outRight[i] = limitedR
 

@@ -56,6 +56,10 @@ class AndroidAudioTrackSink : PcmAudioSink {
             .setBufferSizeInBytes(minBuf * 2)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
+        if (created.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { created.release() }
+            throw IllegalStateException("Failed to initialize AudioTrack (state=${created.state})")
+        }
         trackRef.set(created)
     }
 
@@ -75,8 +79,11 @@ class AndroidAudioTrackSink : PcmAudioSink {
     override fun stopAndRelease() {
         val t = trackRef.getAndSet(null) ?: return
         try {
-            if (t.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                t.pause()
+            val state = t.playState
+            if (state == AudioTrack.PLAYSTATE_PLAYING || state == AudioTrack.PLAYSTATE_PAUSED) {
+                if (state == AudioTrack.PLAYSTATE_PLAYING) {
+                    t.pause()
+                }
                 t.flush()
                 t.stop()
             }
@@ -138,6 +145,7 @@ class AmbientAudioPlayer(
                     sink.play()
                     val pcmBuffer = ShortArray(framesPerBuffer * 2)
 
+                    var consecutiveZeroWrites = 0
                     while (running.get() && generation.get() == sessionToken) {
                         mixer.renderPcm16Interleaved(framesPerBuffer, pcmBuffer)
                         if (!running.get() || generation.get() != sessionToken) break
@@ -145,6 +153,18 @@ class AmbientAudioPlayer(
                         val written = sink.write(pcmBuffer, 0, pcmBuffer.size)
                         if (written < 0) {
                             break
+                        }
+                        if (written == 0) {
+                            if (++consecutiveZeroWrites >= MAX_CONSECUTIVE_ZERO_WRITES) {
+                                break
+                            }
+                            try {
+                                Thread.sleep(5L)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        } else {
+                            consecutiveZeroWrites = 0
                         }
                     }
                 } finally {
@@ -182,14 +202,10 @@ class AmbientAudioPlayer(
                 return
             }
         }
-        // Wake thread if sleeping/blocked, join cleanly, and guarantee idempotent sink release
-        threadToJoin?.interrupt()
-        try {
-            threadToJoin?.join(250L)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
+        // Release/stop sink FIRST to immediately unblock native AudioTrack.write(WRITE_BLOCKING)
+        // without stalling the caller thread for 250ms, then interrupt & join cleanly.
         sinkToStop?.stopAndRelease()
+        threadToJoin?.interrupt()
         if (threadToJoin != null && threadToJoin.isAlive) {
             try {
                 threadToJoin.join(1_000L)
@@ -201,5 +217,9 @@ class AmbientAudioPlayer(
 
     fun release() {
         stop()
+    }
+
+    companion object {
+        private const val MAX_CONSECUTIVE_ZERO_WRITES = 16
     }
 }

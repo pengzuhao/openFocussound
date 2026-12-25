@@ -1,0 +1,44 @@
+name: Feature Request
+description: Propose a new procedural sound channel, DSP improvement, timer workflow, or Compose UI feature
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        FocusSound is 100% offline-first, ad-free, and uses pure Kotlin procedural DSP with zero bundled audio files. Tell us about the focus or sleep workflow you want to improve!
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What is missing or frustrating in your current focus or sleep routine?
+      placeholder: e.g., I want a gentle night-wind sound channel synthesized procedurally to layer with Rainy Cabin...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how this should behave in `:core-dsp` and/or `:app`.
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Likely Scope
+      options:
+        - ":core-dsp (Procedural DSP / Mixer / Timer / Presets)"
+        - ":app Audio & Background Service (AudioTrack / AudioFocus / MediaSession / QS Tile)"
+        - ":app Jetpack Compose UI (Focus / Mixer / Sleep / Stats)"
+        - Documentation / Developer Experience
+    validations:
+      required: true
+  - type: checkboxes
+    id: alignment
+    attributes:
+      label: Project Alignment
+      options:
+        - label: Works 100% offline with zero bundled audio assets and zero network permissions
+          required: false
+        - label: I would be interested in helping implement or test a PR for this
+          required: false

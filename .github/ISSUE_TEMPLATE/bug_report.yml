@@ -1,0 +1,65 @@
+name: Bug Report
+description: Report a DSP audio, mixer, timer, foreground service, or UI bug in FocusSound
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in FocusSound! Please include enough detail below so we can reproduce and fix it reliably.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Module / Area
+      options:
+        - Procedural DSP Generators (:core-dsp / ProceduralSoundEngine)
+        - Multi-Track Mixer & Soft Limiter (:core-dsp / SoundscapeMixer)
+        - Pomodoro & Sleep Fade Timer (:core-dsp / FocusTimerEngine)
+        - Presets & JSON Persistence (:core-dsp / ScenePresetStore / SharedPrefs)
+        - Real-Time AudioTrack Streaming (:app / AmbientAudioPlayer)
+        - Foreground Service, AudioFocus, MediaSession & WakeLock (:app / AmbientPlaybackService)
+        - Quick Settings Tile (:app / FocusSoundTileService)
+        - Jetpack Compose UI (Focus / Mixer / Sleep / Stats)
+        - Build / Gradle / Unit Tests
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the unexpected audio, timer, service, or UI behavior clearly.
+      placeholder: e.g., Switching binaural preset while sleep fade-out is active caused an audible click...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: List the exact steps, preset/timer settings, and audio output device (speaker / Bluetooth / wired headphones).
+      placeholder: |
+        1. Open FocusSound and select Deep Code preset
+        2. Start a 30-minute Sleep timer with 120s fade-out
+        3. Lock the screen and trigger a navigation voice prompt (AudioFocus ducking)
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect FocusSound to do instead?
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Device model, Android version / API level, and JDK / Gradle version (if build-related).
+      placeholder: e.g., Pixel 9, Android 15 (API 35), OpenJDK 17
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logcat / Test Output (optional)
+      description: Paste relevant logcat lines or `make test` output (remove any sensitive personal info).
+      render: text

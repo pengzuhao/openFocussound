@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report
+    url: ../../security/advisories/new
+    about: Please report security, privacy, or WakeLock/IPC vulnerabilities privately instead of opening a public issue.
+  - name: Technical Specification
+    url: ../../blob/main/docs/SPEC.md
+    about: Read the FocusSound DSP equations, audio threading model, and timer specification.
